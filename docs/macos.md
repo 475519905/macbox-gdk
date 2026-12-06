@@ -27,6 +27,9 @@ tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe
 
 # Series X profile
 tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe --console series-x
+
+# High-throughput MetalFX FG + desktop mouse-look preset
+tools/macos/launch-preset.sh /path/to/your/gdk-title/your_title.exe
 ```
 
 To rebuild the native Metal bridge manually:
@@ -75,6 +78,10 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_SHADER_CLEAN=0\|1` | Toggle IR cleanup passes in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_UAV_SIZE_LEVEL0=0\|1` | Query mip level 0 for writable image dimensions on Metal (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_AUDIO_FOLLOW_DEFAULT=0` | Pin CoreAudio render streams to the startup `AudioDeviceID` (`kAudioUnitSubType_HALOutput`) instead of following macOS default output changes (`kAudioUnitSubType_DefaultOutput`) |
+| `MACBOX_MOUSE_LOOK=1` | Map relative pointer motion to the virtual right stick with radial deadzone compensation (`MACBOX_MOUSE_DEADZONE`, default `0.16`) and sensitivity scaling (`MACBOX_MOUSE_SENS`, default `1.0`) |
+| `MACBOX_DESKTOP_INPUT=1` | Enable desktop keyboard/mouse controller bindings and inner-box pointer recentering |
+| `MACBOX_METALFX_FG=1` | Enable `MTLFXFrameInterpolator` 2x frame generation when supported by the host macOS/Metal runtime |
+| `MACBOX_METAL_COMPILER_JOBS=<1..16>` | Concurrent live `MTLCompilerService` XPC pipeline compile limit (default `4`) |
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
