@@ -139,6 +139,7 @@ trait Source: Send {
     fn scripted_keys(&mut self) -> Vec<KeyState> {
         Vec::new()
     }
+    fn mouse_look(&mut self) -> MouseSample { MouseSample::default() }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
@@ -163,6 +164,180 @@ fn fallback(keys: &[KeyState]) -> PadState {
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
     }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct MouseSample {
+    look: Option<(f32, f32)>,
+    desktop: bool,
+    driving: bool,
+    left: bool,
+    right: bool,
+    middle: bool,
+    menu_direction: u32,
+}
+
+fn fallback_with_mouse(keys: &[KeyState], mouse: MouseSample) -> PadState {
+    let mut pad = fallback(keys);
+    if let Some((x,y)) = mouse.look {
+        pad.right_x = x;
+        pad.right_y = y;
+    }
+    if !mouse.desktop {
+        return pad;
+    }
+    if mouse.look.is_none() {
+        pad.buttons |= mouse.menu_direction;
+        if mouse.left { pad.buttons |= A; }
+        if mouse.right { pad.buttons |= B; }
+        return pad;
+    }
+    let pressed = |codes: &[u8]| keys.iter().any(|k| codes.contains(&k.virtual_key));
+    // This preset assumes the default controller layout. Replace the legacy
+    // letter bindings only in capture mode, keeping the original fallback for menus.
+    pad.buttons &= !(LEFT_SHOULDER | RIGHT_SHOULDER | LEFT_STICK | VIEW);
+    for (codes, bit) in [
+        (&[0x20][..], A), (&[b'F'][..], Y), (&[b'E'][..], UP),
+        (&[b'Q'][..], RIGHT_SHOULDER), (&[0x09][..], LEFT_SHOULDER),
+        (&[b'M'][..], VIEW), (&[0xa2, 0xa3][..], B),
+    ] {
+        if pressed(codes) { pad.buttons |= bit; }
+    }
+    if mouse.middle { pad.buttons |= RIGHT_STICK; }
+    if mouse.driving {
+        pad.left_y = 0.0;
+        pad.right_trigger = if pressed(b"W") { 1.0 } else { pad.right_trigger };
+        pad.left_trigger = if pressed(b"S") { 1.0 } else { pad.left_trigger };
+        if mouse.left { pad.buttons |= RIGHT_SHOULDER; }
+        if pressed(b"H") { pad.buttons |= LEFT_STICK; }
+    } else {
+        if pressed(&[0xa0, 0xa1]) { pad.buttons |= LEFT_STICK; }
+        if mouse.right { pad.left_trigger = 1.0; }
+        if mouse.left { pad.right_trigger = 1.0; }
+    }
+    pad
+}
+
+#[test]
+fn mouse_does_not_change_movement_or_buttons_in_legacy_mode() {
+    let keys = [b'W', b'D', b'L', b'F'].map(|virtual_key| KeyState { virtual_key, ..Default::default() });
+    let base = fallback(&keys);
+    let mut expected = base;
+    expected.right_x = -0.44;
+    expected.right_y = 0.73;
+    assert_eq!(fallback_with_mouse(&keys, MouseSample { look: Some((-0.44,0.73)), ..Default::default() }), expected);
+    assert_eq!(fallback_with_mouse(&keys, MouseSample::default()),base);
+}
+
+#[test]
+fn desktop_mouse_modes_do_not_mix_confirm_fire_and_throttle() {
+    let keys = [b'W', b'D', b'F', 0xa0].map(|virtual_key| KeyState { virtual_key, ..Default::default() });
+    let menu = MouseSample { desktop: true, left: true, right: true, menu_direction: DOWN, ..Default::default() };
+    let m = fallback_with_mouse(&[], menu);
+    assert_eq!(m.buttons, A | B | DOWN);
+    assert_eq!(m.left_trigger + m.right_trigger, 0.0);
+    let foot = MouseSample { look: Some((0.5,0.0)), menu_direction: 0, ..menu };
+    let f = fallback_with_mouse(&keys, foot);
+    assert_eq!(f.buttons, Y | LEFT_STICK);
+    assert_eq!((f.left_x, f.left_y, f.right_x, f.right_y), (1.0,1.0,0.5,0.0));
+    assert_eq!((f.right_trigger, f.left_trigger), (1.0,1.0));
+    let drive = fallback_with_mouse(&keys, MouseSample { driving: true, ..foot });
+    assert_eq!(drive.buttons, Y | RIGHT_SHOULDER);
+    assert_eq!((drive.left_x, drive.left_y, drive.right_trigger, drive.left_trigger), (1.0,0.0,1.0,0.0));
+}
+
+/// Converts raw pointer deltas into virtual right-stick deflection with radial
+/// deadzone compensation, short poll-gap hold (for 90-125 Hz pointer streams),
+/// and hitch-tolerant integration.
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+struct MouseFilter {
+    vel: (f32, f32),
+    idle_secs: f32,
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+impl MouseFilter {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn step(&mut self, dx: i32, dy: i32, dt: f32, sens: f32, deadzone: f32) -> (f32, f32) {
+        if !(dt > 0.0 && dt < 0.50) {
+            self.reset();
+            return (0.0, 0.0);
+        }
+        let dt_eff = dt.clamp(0.004, 0.050);
+        let sens = sens.clamp(0.1, 5.0);
+        let deadzone = deadzone.clamp(0.0, 0.40);
+        if dx != 0 || dy != 0 {
+            let span = (dt + self.idle_secs.min(0.024)).clamp(0.004, 0.050);
+            let gain = sens / (span * 520.0);
+            let raw_x = (dx as f32 * gain).clamp(-1.5, 1.5);
+            let raw_y = (dy as f32 * gain).clamp(-1.5, 1.5);
+            let mix = 1.0 - (-dt_eff / 0.006).exp();
+            self.vel.0 += (raw_x - self.vel.0) * mix;
+            self.vel.1 += (raw_y - self.vel.1) * mix;
+            self.idle_secs = 0.0;
+        } else {
+            self.idle_secs += dt;
+            if self.idle_secs <= 0.014 {
+                let decay = (-dt_eff / 0.018).exp();
+                self.vel.0 *= decay;
+                self.vel.1 *= decay;
+            } else if self.idle_secs < 0.022 {
+                let decay = (-dt_eff / 0.004).exp();
+                self.vel.0 *= decay;
+                self.vel.1 *= decay;
+            } else {
+                self.vel = (0.0, 0.0);
+            }
+        }
+        let mag = self.vel.0.hypot(self.vel.1);
+        if mag < 0.003 {
+            self.vel = (0.0, 0.0);
+            return (0.0, 0.0);
+        }
+        let curved = mag.min(1.0).powf(0.85);
+        let out_mag = (deadzone + (1.0 - deadzone) * curved).min(1.0);
+        (self.vel.0 / mag * out_mag, self.vel.1 / mag * out_mag)
+    }
+}
+
+/// Returns true when the pointer has drifted outside the inner capture box and
+/// needs a single warp back to `mid` (avoiding per-poll cursor warps that flush
+/// pending pointer move events in Wine's macOS driver).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn needs_recenter(pos: (i32, i32), mid: (i32, i32), client_size: (i32, i32)) -> bool {
+    let margin_x = (client_size.0 / 4).max(16).min((client_size.0 / 2 - 4).max(1));
+    let margin_y = (client_size.1 / 4).max(16).min((client_size.1 / 2 - 4).max(1));
+    (pos.0 - mid.0).abs() > margin_x || (pos.1 - mid.1).abs() > margin_y
+}
+
+#[test]
+fn mouse_filter_clears_radial_deadzone_and_stops_cleanly() {
+    let mut filter = MouseFilter::default();
+    // Subtle 1 px movement at 125 Hz immediately clears the radial deadzone.
+    let (rx, ry) = filter.step(1, 0, 0.008, 1.0, 0.16);
+    assert!(rx > 0.16 && ry.abs() < 1e-6, "got ({rx}, {ry})");
+    // A single zero-delta 8 ms poll between 90 Hz packets keeps motion alive.
+    let (hold_x, _) = filter.step(0, 0, 0.008, 1.0, 0.16);
+    assert!(hold_x > 0.16, "dropped into deadzone on single beat gap: {hold_x}");
+    // Genuine stop settles cleanly to exact zero within three 8 ms ticks.
+    let _ = filter.step(0, 0, 0.008, 1.0, 0.16);
+    assert_eq!(filter.step(0, 0, 0.008, 1.0, 0.16), (0.0, 0.0));
+    // A 250 ms frame hitch does not zero an active turn, while >500 ms resets.
+    let (hitch_x, _) = filter.step(8, 0, 0.25, 1.0, 0.16);
+    assert!(hitch_x > 0.16, "250 ms hitch dropped turn: {hitch_x}");
+    assert_eq!(filter.step(8, 0, 0.60, 1.0, 0.16), (0.0, 0.0));
+}
+
+#[test]
+fn edge_recenter_triggers_only_near_outer_quarter() {
+    assert!(!needs_recenter((820, 460), (800, 450), (1600, 900)));
+    assert!(!needs_recenter((1200, 675), (800, 450), (1600, 900)));
+    assert!(needs_recenter((1201, 450), (800, 450), (1600, 900)));
+    assert!(needs_recenter((800, 224), (800, 450), (1600, 900)));
 }
 
 /// Combines `extra` (from `MACBOX_KEYS`) onto `base` (a physical host pad).
@@ -379,6 +554,7 @@ struct Slot {
 }
 
 struct State {
+    mouse_look: MouseSample,
     slots: [Slot; DEVICES],
     /// Host slots that have reported non-rest input on their current connection.
     seen_input: [bool; PADS],
@@ -428,6 +604,7 @@ impl Hub {
             source: Mutex::new(source),
             one_pad,
             state: Mutex::new(State {
+                mouse_look: MouseSample::default(),
                 slots: Default::default(),
                 seen_input: [false; PADS],
                 callbacks: Vec::new(),
@@ -467,18 +644,20 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, scripted) = {
+        let (pads, keys, scripted, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             #[cfg(any(test, feature = "diagnostics"))]
             let scripted = source.scripted_keys();
             #[cfg(not(any(test, feature = "diagnostics")))]
             let scripted: [KeyState; 0] = [];
-            (pads, source.keys(), scripted)
+            (pads, source.keys(), scripted, source.mouse_look())
         };
-        let events = self
-            .state()
-            .poll(&self.devices, self.one_pad, pads, keys, &scripted);
+        let events = {
+            let mut state = self.state();
+            state.mouse_look = mouse;
+            state.poll(&self.devices, self.one_pad, pads, keys, &scripted)
+        };
         self.deliver(events);
     }
 
@@ -554,7 +733,7 @@ impl State {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         let fallback = (!any_pad).then(|| {
-            let base = fallback(&keys);
+            let base = fallback_with_mouse(&keys, self.mouse_look);
             #[cfg(any(test, feature = "diagnostics"))]
             if !scripted.is_empty() {
                 return merge_pad(base, fallback(scripted));
@@ -589,7 +768,7 @@ impl State {
             let _ = self.mac.latch(slot, None, now);
             self.update(devices, slot, None, now, &mut events);
         }
-        let base = fallback(&keys);
+        let base = fallback_with_mouse(&keys, self.mouse_look);
         #[cfg(any(test, feature = "diagnostics"))]
         let base = if scripted.is_empty() {
             base
@@ -1310,6 +1489,7 @@ mod host {
 
     #[derive(Default)]
     pub(super) struct Host {
+        mouse: MouseLook,
         empty_until: [Option<Instant>; PADS],
         /// macOS port: `MACBOX_INPUT_REFOCUS`.
         refocus: super::mac::Refocus,
@@ -1317,6 +1497,360 @@ mod host {
         watch: super::mac::Watch,
         /// macOS port: `MACBOX_PAD_REARM`.
         rearm: super::mac::PadRearm,
+    }
+
+    // ShowCursor changes the calling GUI thread's display counter. Send
+    // visibility requests to the window thread rather than the input poller.
+    static CURSOR_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static CURSOR_BALANCE: std::cell::Cell<CursorBalance> = const {
+            std::cell::Cell::new(CursorBalance { hidden_for: 0, decrements: 0 })
+        };
+    }
+
+    fn cursor_message() -> u32 {
+        use windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
+        static MSG: LazyLock<u32> = LazyLock::new(|| {
+            let name: Vec<u16> = "MacBox.Desktop.CursorVisibility".encode_utf16().chain(Some(0)).collect();
+            // SAFETY: the name is null-terminated and valid for the call.
+            unsafe { RegisterWindowMessageW(name.as_ptr()) }
+        });
+        *MSG
+    }
+
+    unsafe extern "system" fn observe_cursor_message(code: i32, wp: usize, lp: isize) -> isize {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        if code >= 0 && lp != 0 {
+            // SAFETY: WH_CALLWNDPROC passes a valid CWPSTRUCT for this code.
+            let msg = unsafe { &*(lp as *const wm::CWPSTRUCT) };
+            let hwnd = msg.hwnd as usize;
+            let inactive = (msg.message == wm::WM_ACTIVATE && msg.wParam as u16 == wm::WA_INACTIVE as u16)
+                || (msg.message == wm::WM_ACTIVATEAPP && msg.wParam == 0)
+                || msg.message == wm::WM_NCDESTROY;
+            // Reconcile also on pointer movement if a stalled message
+            // pump did not service the explicit visibility request in time.
+            if hwnd != 0 && (inactive || msg.message == wm::WM_SETCURSOR
+                || msg.message == cursor_message()) {
+                if inactive {
+                    let _ = CURSOR_WINDOW.compare_exchange(hwnd, 0, Ordering::Relaxed, Ordering::Relaxed);
+                }
+                let desired = CURSOR_WINDOW.load(Ordering::Relaxed);
+                CURSOR_BALANCE.with(|state| {
+                    let mut balance = state.get();
+                    if balance.hidden_for == hwnd || desired == hwnd {
+                        // SAFETY: only hide for the current foreground window.
+                        let want_hidden = hwnd == desired && !inactive
+                            && unsafe { wm::GetForegroundWindow() } == msg.hwnd;
+                        balance.update(if want_hidden { hwnd } else { 0 }, |show| {
+                            // SAFETY: runs on the hooked window's own GUI thread.
+                            unsafe { wm::ShowCursor(i32::from(show)) }
+                        });
+                        state.set(balance);
+                    }
+                });
+            }
+        }
+        // SAFETY: hand the original arguments to the next hook unchanged.
+        unsafe { wm::CallNextHookEx(std::ptr::null_mut(), code, wp, lp) }
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct CursorBalance {
+        hidden_for: usize,
+        decrements: u8,
+    }
+
+    impl CursorBalance {
+        fn update(&mut self, window: usize, mut show: impl FnMut(bool) -> i32) {
+            if window == self.hidden_for { return; }
+            for _ in 0..self.decrements { show(true); }
+            self.decrements = 0;
+            self.hidden_for = window;
+            if window != 0 {
+                for _ in 0..32 {
+                    self.decrements += 1;
+                    if show(false) < 0 { break; }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_hiding_balances_counter_on_release_and_window_switch() {
+        use std::cell::Cell;
+        let count = Cell::new(2);
+        let calls = Cell::new(0);
+        let update = |show| {
+            calls.set(calls.get() + 1);
+            count.set(count.get() + if show {1} else {-1});
+            count.get()
+        };
+        let mut state = CursorBalance::default();
+        state.update(1, update);
+        assert_eq!(count.get(), -1);
+        state.update(1, update);
+        assert_eq!(calls.get(), 3);
+        state.update(2, update);
+        assert_eq!(count.get(), -1);
+        state.update(0, update);
+        state.update(0, update);
+        assert_eq!(count.get(), 2);
+        assert_eq!(calls.get(), 12);
+    }
+
+    // Observe the queue of the title's own foreground window. This is not
+    // a global mouse hook; do not swallow the original event.
+    static WHEEL_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static WHEEL_DELTA: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+    unsafe extern "system" fn observe_mouse_message(code: i32, wp: usize, lp: isize) -> isize {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        if code >= 0 && wp == wm::PM_REMOVE as usize && lp != 0 {
+            // SAFETY: WH_GETMESSAGE passes a MSG when the hook code is nonnegative.
+            let msg = unsafe { &*(lp as *const wm::MSG) };
+            let hwnd = WHEEL_WINDOW.load(Ordering::Relaxed);
+            if hwnd != 0 && msg.message == wm::WM_MOUSEWHEEL && msg.hwnd as usize == hwnd {
+                let delta = (msg.wParam >> 16) as i16 as i32;
+                let _ = WHEEL_DELTA.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_add(delta).clamp(-960, 960))
+                });
+            }
+        }
+        // SAFETY: forward the original hook arguments without modifying the message.
+        unsafe { wm::CallNextHookEx(std::ptr::null_mut(), code, wp, lp) }
+    }
+
+    #[derive(Default)]
+    struct MouseLook {
+        captured: bool,
+        driving: bool,
+        toggle_down: bool,
+        drive_down: bool,
+        escape_down: bool,
+        window: usize,
+        anchor: Option<(Instant, i32, i32, i32, i32)>,
+        filter: super::MouseFilter,
+        cursor_threads: Vec<u32>,
+        click_blocked: bool,
+        wheel_hook: usize,
+        wheel_attempted: bool,
+        wheel_remainder: i32,
+        wheel_pulse: Option<(Instant, u32)>,
+    }
+
+    impl MouseLook {
+        fn apply_cursor(&mut self, hide: bool, thread: u32) {
+            use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+            let message = cursor_message();
+            if message == 0 || self.window == 0 { return; }
+            if hide && !self.cursor_threads.contains(&thread) {
+                // SAFETY: thread was identified as owning our foreground window.
+                let hook = unsafe {
+                    wm::SetWindowsHookExW(wm::WH_CALLWNDPROC, Some(observe_cursor_message), std::ptr::null_mut(), thread)
+                };
+                if hook.is_null() {
+                    tracing::warn!("cursor visibility hook could not be installed");
+                    return;
+                }
+                self.cursor_threads.push(thread);
+            }
+            if hide {
+                CURSOR_WINDOW.store(self.window, Ordering::Relaxed);
+            } else {
+                let _ = CURSOR_WINDOW.compare_exchange(self.window, 0, Ordering::Relaxed, Ordering::Relaxed);
+            }
+            // Send the registered message on the window's thread. Bound the
+            // delay if rendering has stalled; activation/deactivation also
+            // restores the visibility counter on the window thread.
+            let mut result = 0;
+            // SAFETY: the optional output is valid, and Windows checks the HWND.
+            unsafe { wm::SendMessageTimeoutW(self.window as _, message, 0, 0,
+                wm::SMTO_ABORTIFHUNG | wm::SMTO_BLOCK, 30, &mut result) };
+        }
+
+        fn stop_wheel(&mut self) {
+            use windows_sys::Win32::UI::WindowsAndMessaging::UnhookWindowsHookEx;
+            WHEEL_WINDOW.store(0, Ordering::Relaxed);
+            if self.wheel_hook != 0 {
+                // SAFETY: stored handle belongs to this layer's thread-local hook.
+                unsafe { UnhookWindowsHookEx(self.wheel_hook as _) };
+            }
+            self.wheel_hook = 0;
+            self.wheel_attempted = false;
+            self.wheel_remainder = 0;
+            self.wheel_pulse = None;
+            WHEEL_DELTA.store(0, Ordering::Relaxed);
+        }
+
+        fn menu_wheel(&mut self, thread: u32, inside: bool, now: Instant) -> u32 {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowsHookExW, WH_GETMESSAGE};
+            if !self.wheel_attempted && thread != 0 {
+                self.wheel_attempted = true;
+                WHEEL_WINDOW.store(self.window, Ordering::Relaxed);
+                // SAFETY: thread ID was read from our own foreground window.
+                self.wheel_hook = unsafe {
+                    SetWindowsHookExW(WH_GETMESSAGE, Some(observe_mouse_message), std::ptr::null_mut(), thread)
+                } as usize;
+                tracing::info!(active = self.wheel_hook != 0, "mouse menu wheel hook");
+            }
+            let delta = WHEEL_DELTA.swap(0, Ordering::Relaxed);
+            if !inside {
+                self.wheel_pulse = None;
+                self.wheel_remainder = 0;
+                return 0;
+            }
+            self.wheel_remainder = (self.wheel_remainder + delta).clamp(-960, 960);
+            if let Some((start, button)) = self.wheel_pulse {
+                let age = now.duration_since(start);
+                if age < Duration::from_millis(62) { return button; }
+                if age < Duration::from_millis(125) { return 0; }
+                self.wheel_pulse = None;
+            }
+            if self.wheel_remainder.abs() < 120 { return 0; }
+            let sign = self.wheel_remainder.signum();
+            self.wheel_remainder -= sign * 120;
+            let button = if sign > 0 { UP } else { DOWN };
+            self.wheel_pulse = Some((now, button));
+            button
+        }
+
+        fn poll(&mut self) -> MouseSample {
+            use windows_sys::Win32::{Foundation::{POINT, RECT}, Graphics::Gdi::{ClientToScreen, ScreenToClient},
+                UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, SetCursorPos, IsIconic}};
+            static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("MACBOX_MOUSE_LOOK").as_deref()==Ok("1"));
+            static DESKTOP: LazyLock<bool> = LazyLock::new(|| std::env::var("MACBOX_DESKTOP_INPUT").as_deref()==Ok("1"));
+            if !*ON { return MouseSample::default(); }
+            // SAFETY: Win32 queries use local output buffers. Only read or warp
+            // the pointer for our foreground window after an explicit capture.
+            unsafe {
+                let hwnd = GetForegroundWindow();
+                let mut pid = 0;
+                let thread = GetWindowThreadProcessId(hwnd, &mut pid);
+                let down = GetAsyncKeyState(0x77) < 0;
+                let drive = GetAsyncKeyState(0x76) < 0;
+                let escape = GetAsyncKeyState(0x1b) < 0;
+                if hwnd.is_null() || pid != GetCurrentProcessId() || IsIconic(hwnd) != 0 {
+                    if *DESKTOP && self.captured { self.apply_cursor(false, 0); }
+                    self.stop_wheel();
+                    let cursor_threads = std::mem::take(&mut self.cursor_threads);
+                    *self = Self { cursor_threads, toggle_down: down, drive_down: drive, escape_down: escape,
+                                   click_blocked: true, ..Self::default() };
+                    return MouseSample::default();
+                }
+                if self.window != hwnd as usize {
+                    if *DESKTOP && self.captured { self.apply_cursor(false, 0); }
+                    self.stop_wheel();
+                    let cursor_threads = std::mem::take(&mut self.cursor_threads);
+                    *self = Self { cursor_threads, window: hwnd as usize, toggle_down: down, drive_down: drive,
+                                   escape_down: escape, click_blocked: true, ..Self::default() };
+                }
+                let toggle = down && !self.toggle_down;
+                let lost_activation = self.cursor_threads.contains(&thread)
+                    && CURSOR_WINDOW.load(Ordering::Relaxed) != self.window;
+                let release = *DESKTOP && self.captured
+                    && ((escape && !self.escape_down) || lost_activation);
+                if toggle || release {
+                    self.stop_wheel();
+                    self.captured = toggle && !self.captured && !release;
+                    if *DESKTOP { self.apply_cursor(self.captured, thread); }
+                    self.anchor = None;
+                    self.filter.reset();
+                    self.click_blocked = true;
+                    tracing::info!(enabled = self.captured, "mouse look toggled");
+                }
+                if *DESKTOP && self.captured && drive && !self.drive_down {
+                    self.driving = !self.driving;
+                    self.click_blocked = true;
+                    tracing::info!(enabled = self.driving, "mouse driving mode toggled");
+                }
+                self.toggle_down = down;
+                self.drive_down = drive;
+                self.escape_down = escape;
+                let mut out = MouseSample { desktop: *DESKTOP, driving: self.driving, ..Default::default() };
+                let mut rect = RECT::default();
+                let mut pos = POINT::default();
+                if GetClientRect(hwnd, &mut rect) == 0 || rect.right < 2 || rect.bottom < 2 || GetCursorPos(&mut pos) == 0 {
+                    if *DESKTOP && self.captured { self.apply_cursor(false, thread); }
+                    self.captured = false;
+                    return out;
+                }
+                let now = Instant::now();
+                if *DESKTOP {
+                    let mut client = pos;
+                    let inside = ScreenToClient(hwnd, &mut client) != 0 && client.x >= rect.left
+                        && client.x < rect.right && client.y >= rect.top && client.y < rect.bottom;
+                    let (left, right, middle) = (GetAsyncKeyState(1) < 0, GetAsyncKeyState(2) < 0, GetAsyncKeyState(4) < 0);
+                    if !inside && (left || right || middle) { self.click_blocked = true; }
+                    if !left && !right && !middle && inside { self.click_blocked = false; }
+                    if inside && !self.click_blocked {
+                        out.left = left;
+                        out.right = right;
+                        out.middle = middle;
+                    }
+                    if !self.captured {
+                        out.menu_direction = self.menu_wheel(thread, inside, now);
+                    }
+                }
+                if !self.captured { return out; }
+                static SENS: LazyLock<f32> = LazyLock::new(|| {
+                    std::env::var("MACBOX_MOUSE_SENS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<f32>().ok())
+                        .unwrap_or(1.0)
+                        .clamp(0.1, 5.0)
+                });
+                static DEADZONE: LazyLock<f32> = LazyLock::new(|| {
+                    std::env::var("MACBOX_MOUSE_DEADZONE")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<f32>().ok())
+                        .unwrap_or(0.16)
+                        .clamp(0.0, 0.40)
+                });
+                let mut mid = POINT { x: rect.right / 2, y: rect.bottom / 2 };
+                if ClientToScreen(hwnd, &mut mid) == 0 || GetForegroundWindow() != hwnd {
+                    if *DESKTOP && self.captured { self.apply_cursor(false, thread); }
+                    self.captured = false;
+                    return MouseSample::default();
+                }
+                let Some((prev, prev_x, prev_y, mid_x, mid_y)) = self.anchor else {
+                    if (pos.x != mid.x || pos.y != mid.y) && SetCursorPos(mid.x, mid.y) == 0 {
+                        if *DESKTOP && self.captured { self.apply_cursor(false, thread); }
+                        self.captured = false;
+                        return MouseSample::default();
+                    }
+                    self.anchor = Some((now, mid.x, mid.y, mid.x, mid.y));
+                    self.filter.reset();
+                    out.look = Some((0.0, 0.0));
+                    return out;
+                };
+                if mid_x != mid.x || mid_y != mid.y {
+                    if SetCursorPos(mid.x, mid.y) == 0 {
+                        if *DESKTOP && self.captured { self.apply_cursor(false, thread); }
+                        self.captured = false;
+                        return MouseSample::default();
+                    }
+                    self.anchor = Some((now, mid.x, mid.y, mid.x, mid.y));
+                    self.filter.reset();
+                    out.look = Some((0.0, 0.0));
+                    return out;
+                }
+                let dx = pos.x - prev_x;
+                let dy = prev_y - pos.y;
+                if super::needs_recenter((pos.x, pos.y), (mid.x, mid.y), (rect.right, rect.bottom)) {
+                    if SetCursorPos(mid.x, mid.y) == 0 {
+                        if *DESKTOP && self.captured { self.apply_cursor(false, thread); }
+                        self.captured = false;
+                        return MouseSample::default();
+                    }
+                    self.anchor = Some((now, mid.x, mid.y, mid.x, mid.y));
+                } else {
+                    self.anchor = Some((now, pos.x, pos.y, mid.x, mid.y));
+                }
+                let dt = now.duration_since(prev).as_secs_f32();
+                out.look = Some(self.filter.step(dx, dy, dt, *SENS, *DEADZONE));
+                out
+            }
+        }
     }
 
     fn key_state(vk: u8) -> KeyState {
@@ -1331,6 +1865,7 @@ mod host {
     }
 
     impl Source for Host {
+        fn mouse_look(&mut self) -> MouseSample { self.mouse.poll() }
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             // macOS port: `MACBOX_HOST_PADS=0` leaves every XInput slot empty, so
             // only the keyboard's stand-in pad exists (bench runs: a controller
