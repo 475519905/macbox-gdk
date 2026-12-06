@@ -633,6 +633,8 @@ struct Lanes<'a> {
     /// Blocks whose closing branch is lowered as a group-lockstep branch
     /// (`structure_lockstep`): its edges carry no per-lane condition.
     lockstep_branches: Vec<bool>,
+    /// Disables constant-join resolution while draining nested lockstep mask phis.
+    no_constant_joins: bool,
 }
 
 /// What [`Lanes::join_arguments`] works out for one join argument.
@@ -721,6 +723,7 @@ impl<'a> Lanes<'a> {
             phi_joins: Vec::new(),
             late: None,
             lockstep_branches: Vec::new(),
+            no_constant_joins: false,
         };
         for block in blocks {
             if let Exit::Branch { taken, not_taken } = block.exit
@@ -1052,6 +1055,28 @@ impl<'a> Lanes<'a> {
     /// stays untracked, and is refused where the join is lowered.
     fn join_arguments(&mut self) -> Map<Value, Bool> {
         let mut joined = Map::default();
+        if !self.lockstep_branches.is_empty() {
+            self.no_constant_joins = true;
+            let mut idx = 0;
+            while idx < self.phi_joins.len() {
+                let args = self.phi_joins[idx].clone();
+                for a in args {
+                    if !self.masks.contains_key(&a) && !self.other.contains_key(&a) {
+                        let (m, derived) = self.mask(a);
+                        if self.b.overflow {
+                            self.no_constant_joins = false;
+                            self.b.overflow = false;
+                            return Map::default();
+                        }
+                        if derived {
+                            joined.insert(a.0, m);
+                        }
+                    }
+                }
+                idx += 1;
+            }
+            self.no_constant_joins = false;
+        }
         let joins = std::mem::take(&mut self.phi_joins);
         let tracked = |l: &Self, a: &Key| l.masks.contains_key(a) || l.other.contains_key(a);
         if joins.iter().flatten().all(|a| tracked(self, a)) {
@@ -1234,7 +1259,7 @@ impl<'a> Lanes<'a> {
             late.failed = true;
             return Some((Bool::FALSE, false));
         }
-        if !self.unresolved.contains(&id) {
+        if !self.no_constant_joins && !self.unresolved.contains(&id) {
             for value in [true, false] {
                 let b = &mut self.b;
                 let holds = forward.iter().all(|&(e, m)| {

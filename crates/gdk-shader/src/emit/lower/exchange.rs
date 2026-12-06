@@ -342,7 +342,12 @@ impl Lower<'_> {
         }
         let b = self.cur_ir;
         let exec = inst.read(Reg::S(EXEC))?;
-        let &m = self.x.st.masks.get(&exec)?;
+        let &m = self
+            .x
+            .st
+            .masks
+            .get(&exec)
+            .or_else(|| self.x.st.other.get(&exec))?;
         if self.x.mac.fast_first {
             return self.exchanged_first_once(b, m, x);
         }
@@ -429,6 +434,12 @@ impl Lower<'_> {
             .iter()
             .position(|x| std::ptr::eq(x, inst));
         self.exchange_in(b) && i.is_some_and(|i| self.x.st.guards[b][i].is_none())
+    }
+
+    /// Whether IR block `b` can host a cross-half hand-over without reserving
+    /// shared-memory slots (used for the zero low dword of `ActiveF64`).
+    pub(super) fn can_exchange_halves_in(&mut self, b: usize) -> bool {
+        self.exchange_slots().is_some() && (self.exchange_together(b) || self.exchange_in(b))
     }
 
     /// Whether a half's answer made in IR block `b` can be handed over

@@ -63,12 +63,11 @@ impl Lower<'_> {
         if self.mask_data == MaskData::None {
             return Err("a wave reduction in a mesh shader");
         }
-        self.same_half("a wave reduction over both 32-lane halves (wave64 on a 32-lane host)")?;
+        const ACROSS: Why = "a wave reduction over both 32-lane halves (wave64 on a 32-lane host)";
         let (lo, hi) = (self.i32_of(lo)?, self.i32_of(hi)?);
         if self.s.m.int_value(lo) != Some(0) || self.s.m.int_value(hi) != Some(ONE_HIGH.into()) {
             return Err("a whole-wave sum of 64-bit floats other than of the constant 1.0");
         }
-        let c = self.cur;
         let &m = self
             .x
             .st
@@ -76,9 +75,26 @@ impl Lower<'_> {
             .get(&mask)
             .ok_or("a wave reduction's untracked mask")?;
         if !high {
+            if self.halves
+                && !self.one_host_wave()
+                && !self.can_exchange_halves_in(self.cur_ir)
+                && !(self.x.mac.across && self.across_here())
+            {
+                self.same_half(ACROSS)?;
+            }
             // A count of at most 64 has no bit in the low dword.
             return Ok(self.s.m.i32(0));
         }
+        let exact = !self.one_host_wave() && self.exchange_halves_in(self.cur_ir);
+        let across = !exact
+            && self.halves
+            && !self.one_host_wave()
+            && self.x.mac.across
+            && self.across_here();
+        if !exact && !across && self.halves && !self.one_host_wave() {
+            self.same_half(ACROSS)?;
+        }
+        let c = self.cur;
         let on = self.boolean(m, c)?;
         let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
         let x = self.s.m.select(c, on, one, zero);
@@ -93,6 +109,14 @@ impl Lower<'_> {
             119,
             &[x, sum, unsigned],
         );
-        Ok(count_f64_high(&mut self.s.m, c, n))
+        let n = if exact {
+            self.exchanged_reduction(super::super::wave::Op::AddU, n, None, 0)
+                .ok_or("a wave reduction's operation")?
+        } else if across {
+            self.reduce_across(super::super::wave::Op::AddU, n, n, false, 0)?
+        } else {
+            n
+        };
+        Ok(count_f64_high(&mut self.s.m, self.cur, n))
     }
 }

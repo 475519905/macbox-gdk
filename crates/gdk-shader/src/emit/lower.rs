@@ -9425,12 +9425,30 @@ impl<'a> Lower<'a> {
     fn uniform_join(&self, b: usize) -> bool {
         let st = self.x.st;
         let preds = &self.x.p.blocks[b].preds;
-        preds.iter().filter(|&&q| self.block[q].is_some()).all(|&q| match st.exits[q] {
-            LaneExit::Branch { when, taken, not_taken } if taken != not_taken => {
-                st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)))
-            }
-            _ => true,
-        })
+        preds
+            .iter()
+            .filter(|&&q| self.block[q].is_some())
+            .all(|&q| {
+                if self.lockstep.is_some_and(|l| {
+                    l.blocks[q]
+                        && (l.branches.contains_key(&q)
+                            || !matches!(self.x.p.blocks[q].exit, Exit::Branch { .. }))
+                }) {
+                    return true;
+                }
+                match st.exits[q] {
+                    LaneExit::Branch {
+                        when,
+                        taken,
+                        not_taken,
+                    } if taken != not_taken => st
+                        .bools
+                        .support(when)
+                        .iter()
+                        .all(|a| matches!(a, Atom::Uniform(_))),
+                    _ => true,
+                }
+            })
     }
 
     /// Whether no lane goes from IR block `q` to `b`.
@@ -11667,10 +11685,31 @@ impl<'a> Lower<'a> {
                 // Data joined with masks where the wave takes one edge (the BVH
                 // walks pop masks from memory): with console lanes the lane's
                 // own bit of the number, as `Atom::Opaque`.
-                let number = self.console_lanes && !self.x.native.wave64 && self.uniform_join(b);
+                let number = self.console_lanes
+                    && (!self.x.native.wave64 || self.lockstep.is_some())
+                    && self.uniform_join(b);
+                let hi_word = if number && self.x.native.wave64 {
+                    match phi.reg {
+                        Reg::S(code) => p.blocks[b]
+                            .phis
+                            .iter()
+                            .find(|hp| hp.reg == Reg::S(code + 1))
+                            .and_then(|hp| match self.vals.get(&hp.args[n]) {
+                                Some(&Val::I32(hw)) => Some(hw),
+                                _ => None,
+                            }),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let x = match (self.x.st.masks.get(&arg), self.vals.get(&arg)) {
                     (Some(&m), _) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
-                    (None, Some(&Val::I32(word))) if number => self.lane_bit(qb, word, None),
+                    (None, Some(&Val::I32(word)))
+                        if number && (!self.x.native.wave64 || hi_word.is_some()) =>
+                    {
+                        self.lane_bit(qb, word, hi_word)
+                    }
                     (None, _) if !self.uniform_join(b) && self.no_mask_lane_on_edge(b, &phi.args, n) => {
                         self.s.m.bool(false)
                     }

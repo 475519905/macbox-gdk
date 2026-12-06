@@ -432,6 +432,15 @@ fn lowered_wave64(
     host_wave32: bool,
     local: bool,
 ) -> Result<lower::Lowered, crate::ShaderError> {
+    lowered_wave64_with(words, host_wave32, local, Default::default())
+}
+
+fn lowered_wave64_with(
+    words: &[u32],
+    host_wave32: bool,
+    local: bool,
+    mac: lower::Mac,
+) -> Result<lower::Lowered, crate::ShaderError> {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: true,
@@ -484,7 +493,7 @@ fn lowered_wave64(
             reads: local,
             lds: false,
         },
-        mac: Default::default(),
+        mac,
         host_wave32,
     })
 }
@@ -549,6 +558,24 @@ fn a_whole_wave_sum_of_the_64_bit_float_one_translates() {
     let halves = lowered_wave64(&words, true, true).expect("in halves");
     assert!(halves.wave_ops);
     assert_eq!(halves.wave_size, Some(32));
+}
+
+/// With half-wave exchange enabled, the 64-lane count of 1.0 sums across both
+/// 32-lane halves through shared memory rather than falling back to half-local
+/// counts.
+#[test]
+fn a_whole_wave_sum_of_the_64_bit_float_one_exchanges_across_halves() {
+    let words = count_of_lanes(0x3FF0_0000);
+    let mac = lower::Mac {
+        exchange: true,
+        ..Default::default()
+    };
+    let on = lowered_wave64_with(&words, true, false, mac).expect("exchanged across halves");
+    assert_eq!(on.exchanges, 1);
+    assert!(on.barriers >= 1);
+    assert_eq!(on.wave_size, Some(32));
+    let with_local = lowered_wave64_with(&words, true, true, mac).expect("exchanged with local");
+    assert_eq!(on.dxil, with_local.dxil);
 }
 
 /// Any other summand would need 64-bit float additions, which the host

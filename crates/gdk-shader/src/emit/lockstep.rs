@@ -340,18 +340,16 @@ fn one_wave_exact(
     }
 
     let mut lockstep_branch_flags = vec![false; n];
-    for b in 0..n {
-        if reachable[b] && matches!(p.blocks[b].exit, Exit::Branch { .. }) {
+    for (b, &reaches) in reachable.iter().enumerate() {
+        if reaches && matches!(p.blocks[b].exit, Exit::Branch { .. }) {
             lockstep_branch_flags[b] = true;
         }
     }
 
-    let st = structure::structure_lockstep(p, &lockstep_branch_flags).ok()?;
-    let res = resource::track(p, &input.native.layout, input.native.stage, Some(&st)).ok()?;
-
     // Map SSA values to their defining instruction (for branch classification
     // and uniform-scalar verification).
     let mut defs: Map<Value, (usize, usize)> = Map::default();
+    let mut mem_ops: Set<Value> = Set::default();
     for (b, block) in p.blocks.iter().enumerate() {
         if !reachable[b] {
             continue;
@@ -360,22 +358,6 @@ fn one_wave_exact(
             for &(_, v) in &inst.writes {
                 defs.insert(v, (b, i));
             }
-        }
-    }
-
-    // Propagate any scalar/SCC value that could differ across lanes:
-    // waterfall descriptor reads (each lane reads its own descriptor),
-    // mask-op SCC outputs (not safe if merged into a scalar SCC phi), and
-    // memory/LDS load or atomic results (two host waves execute loads at
-    // different times and could observe concurrent writes differently).
-    let mut per_lane_scalar: Set<Value> = res.waterfall.reads.iter().copied().collect();
-    let mut mask_scc: Set<Value> = Set::default();
-    let mut mem_scalar: Set<Value> = Set::default();
-    for (b, block) in p.blocks.iter().enumerate() {
-        if !reachable[b] {
-            continue;
-        }
-        for inst in &block.insts {
             if matches!(
                 inst.fields,
                 Fields::Smem { .. }
@@ -385,75 +367,193 @@ fn one_wave_exact(
                     | Fields::Ds { .. }
             ) {
                 for &(_, w) in &inst.writes {
-                    mem_scalar.insert(w);
+                    mem_ops.insert(w);
                 }
-            }
-            if let Some(scc) = inst.write(Reg::Scc)
-                && matches!(inst.fields, Fields::Sop { .. })
-                && !matches!(
-                    inst.name(),
-                    "s_bcnt1_i32_b64" | "s_ff1_i32_b64" | "s_flbit_i32_b64"
-                )
-                && inst.reads.iter().any(|&(r, v)| {
-                    matches!(r, Reg::S(_)) && (st.masks.contains_key(&v) || st.highs.contains_key(&v))
-                })
-            {
-                mask_scc.insert(scc);
             }
         }
     }
-    let mut phi_unsafe: Set<Value> = per_lane_scalar.iter().chain(&mask_scc).copied().collect();
-    loop {
-        let mut changed = false;
+
+    // Iteratively demote any `s_cbranch_scc` whose condition depends on
+    // per-lane waterfall reads (or diverging joins) to an ordinary per-lane
+    // branch, along with any nested branches inside its divergence region.
+    let (in_lockstep, st, res, mem_scalar) = loop {
+        loop {
+            let in_ls = lockstep_blocks(p, &reachable, &lockstep_branch_flags);
+            let mut nested_demoted = false;
+            for (b, flag) in lockstep_branch_flags.iter_mut().enumerate() {
+                if *flag && !in_ls[b] {
+                    *flag = false;
+                    nested_demoted = true;
+                }
+            }
+            if !nested_demoted {
+                break;
+            }
+        }
+        let in_ls = lockstep_blocks(p, &reachable, &lockstep_branch_flags);
+        if !in_ls.iter().any(|&x| x) {
+            return None;
+        }
+
+        let st = structure::structure_lockstep(p, &lockstep_branch_flags).ok()?;
+        let res = resource::track(p, &input.native.layout, input.native.stage, Some(&st)).ok()?;
+
+        // Propagate any scalar/SCC value that could differ across lanes:
+        // waterfall descriptor reads, cross-lane scalar reads inside a
+        // diverged region, phis merging across non-lockstep edges, mask-op SCC
+        // outputs (not safe if merged into a scalar SCC phi), and memory/LDS
+        // load or atomic results.
+        let mut per_lane_scalar: Set<Value> = res.waterfall.reads.iter().copied().collect();
+        let mut mask_scc: Set<Value> = Set::default();
+        let mut mem_scalar: Set<Value> = mem_ops.clone();
         for (b, block) in p.blocks.iter().enumerate() {
             if !reachable[b] {
                 continue;
             }
-            for phi in &block.phis {
-                if phi.args.iter().any(|a| per_lane_scalar.contains(a))
-                    && per_lane_scalar.insert(phi.value)
-                {
-                    changed = true;
-                }
-                if phi.args.iter().any(|a| phi_unsafe.contains(a))
-                    && phi_unsafe.insert(phi.value)
-                {
-                    changed = true;
-                }
-                if phi.args.iter().any(|a| mem_scalar.contains(a))
-                    && mem_scalar.insert(phi.value)
-                {
-                    changed = true;
+            let diverged_join = block.preds.iter().filter(|&&q| reachable[q]).any(|&q| {
+                !in_ls[q]
+                    || matches!(
+                        p.blocks[q].exit,
+                        Exit::Branch { taken, not_taken } if taken != not_taken && !lockstep_branch_flags[q]
+                    )
+            });
+            if diverged_join {
+                for phi in &block.phis {
+                    let mut first_arg = None;
+                    let differs = block
+                        .preds
+                        .iter()
+                        .zip(&phi.args)
+                        .filter(|&(&q, _)| reachable[q])
+                        .any(|(_, &a)| match first_arg {
+                            None => {
+                                first_arg = Some(a);
+                                false
+                            }
+                            Some(prev) => prev != a,
+                        });
+                    if differs {
+                        per_lane_scalar.insert(phi.value);
+                    }
                 }
             }
             for inst in &block.insts {
-                if inst.reads.iter().any(|&(_, v)| per_lane_scalar.contains(&v)) {
+                if !in_ls[b] && matches!(inst.name(), "v_readfirstlane_b32" | "v_readlane_b32") {
                     for &(_, w) in &inst.writes {
-                        if per_lane_scalar.insert(w) {
-                            changed = true;
-                        }
+                        per_lane_scalar.insert(w);
                     }
                 }
-                if inst.reads.iter().any(|&(_, v)| phi_unsafe.contains(&v)) {
-                    for &(_, w) in &inst.writes {
-                        if phi_unsafe.insert(w) {
-                            changed = true;
-                        }
+                if let Some(scc) = inst.write(Reg::Scc)
+                    && matches!(inst.fields, Fields::Sop { .. })
+                    && !matches!(
+                        inst.name(),
+                        "s_bcnt1_i32_b64" | "s_ff1_i32_b64" | "s_flbit_i32_b64"
+                    )
+                    && inst.reads.iter().any(|&(r, v)| {
+                        matches!(r, Reg::S(_))
+                            && (st.masks.contains_key(&v) || st.highs.contains_key(&v))
+                    })
+                {
+                    mask_scc.insert(scc);
+                }
+            }
+        }
+        let mut phi_unsafe: Set<Value> = per_lane_scalar.iter().chain(&mask_scc).copied().collect();
+        loop {
+            let mut changed = false;
+            for (b, block) in p.blocks.iter().enumerate() {
+                if !reachable[b] {
+                    continue;
+                }
+                for phi in &block.phis {
+                    if phi.args.iter().any(|a| per_lane_scalar.contains(a))
+                        && per_lane_scalar.insert(phi.value)
+                    {
+                        changed = true;
+                    }
+                    if phi.args.iter().any(|a| phi_unsafe.contains(a))
+                        && phi_unsafe.insert(phi.value)
+                    {
+                        changed = true;
+                    }
+                    if phi.args.iter().any(|a| mem_scalar.contains(a))
+                        && mem_scalar.insert(phi.value)
+                    {
+                        changed = true;
                     }
                 }
-                if inst.reads.iter().any(|&(_, v)| mem_scalar.contains(&v)) {
-                    for &(_, w) in &inst.writes {
-                        if mem_scalar.insert(w) {
-                            changed = true;
+                for inst in &block.insts {
+                    if inst.reads.iter().any(|&(_, v)| per_lane_scalar.contains(&v)) {
+                        for &(_, w) in &inst.writes {
+                            if per_lane_scalar.insert(w) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    if inst.reads.iter().any(|&(_, v)| phi_unsafe.contains(&v)) {
+                        for &(_, w) in &inst.writes {
+                            if phi_unsafe.insert(w) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    if inst.reads.iter().any(|&(_, v)| mem_scalar.contains(&v)) {
+                        for &(_, w) in &inst.writes {
+                            if mem_scalar.insert(w) {
+                                changed = true;
+                            }
                         }
                     }
                 }
             }
+            if !changed {
+                break;
+            }
         }
-        if !changed {
-            break;
+
+        let is_unsafe = |v: Value| {
+            if defs.contains_key(&v) {
+                per_lane_scalar.contains(&v)
+            } else {
+                phi_unsafe.contains(&v)
+            }
+        };
+        let mut demoted = false;
+        for (b, flag) in lockstep_branch_flags.iter_mut().enumerate() {
+            if !*flag {
+                continue;
+            }
+            let last = p.blocks[b].insts.last()?;
+            if matches!(last.name(), "s_cbranch_scc0" | "s_cbranch_scc1") {
+                let LaneExit::Branch { when, .. } = st.exits[b] else {
+                    return None;
+                };
+                if when == Bool::TRUE || when == Bool::FALSE {
+                    continue;
+                }
+                let scc = last.read(Reg::Scc)?;
+                let support = st.bools.support(when);
+                let uniform_only =
+                    !support.is_empty() && support.iter().all(|a| matches!(a, Atom::Uniform(_)));
+                if uniform_only {
+                    if is_unsafe(scc)
+                        || support
+                            .iter()
+                            .any(|a| matches!(*a, Atom::Uniform(u) if is_unsafe(u)))
+                    {
+                        *flag = false;
+                        demoted = true;
+                    }
+                } else if !defs.contains_key(&scc) {
+                    *flag = false;
+                    demoted = true;
+                }
+            }
         }
-    }
+        if !demoted {
+            break (in_ls, st, res, mem_scalar);
+        }
+    };
 
     // Compute which reachable blocks lie on a cycle (for `exchanged_halves`
     // post-load barriers).
@@ -475,17 +575,24 @@ fn one_wave_exact(
         }
     }
 
+    let all_lds_in_lockstep = cs.lds_bytes() > 0
+        && p.blocks
+            .iter()
+            .enumerate()
+            .filter(|(b, _)| reachable[*b])
+            .all(|(b, blk)| in_lockstep[b] || !blk.insts.iter().any(inst_uses_lds));
+
     let mut plan = Plan {
-        blocks: reachable.clone(),
+        blocks: in_lockstep.clone(),
         looped,
         branches: Map::default(),
         barriers: Set::default(),
-        syncs_lds: cs.lds_bytes() > 0,
+        syncs_lds: all_lds_in_lockstep,
     };
 
-    // Classify every reachable branch block.
-    for (b, &reaches) in reachable.iter().enumerate() {
-        if !reaches {
+    // Classify every lockstep branch block.
+    for (b, &is_ls_branch) in lockstep_branch_flags.iter().enumerate() {
+        if !is_ls_branch {
             continue;
         }
         let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
@@ -498,7 +605,10 @@ fn one_wave_exact(
         let cond = match last.name() {
             "s_cbranch_execz" => {
                 let exec_val = last.read(Reg::S(crate::ir::EXEC))?;
-                let &exec = st.masks.get(&exec_val)?;
+                let &exec = st
+                    .masks
+                    .get(&exec_val)
+                    .or_else(|| st.other.get(&exec_val))?;
                 if exec == Bool::FALSE {
                     GroupCond::Const(true)
                 } else if exec == Bool::TRUE {
@@ -509,7 +619,10 @@ fn one_wave_exact(
             }
             "s_cbranch_execnz" => {
                 let exec_val = last.read(Reg::S(crate::ir::EXEC))?;
-                let &exec = st.masks.get(&exec_val)?;
+                let &exec = st
+                    .masks
+                    .get(&exec_val)
+                    .or_else(|| st.other.get(&exec_val))?;
                 if exec == Bool::TRUE {
                     GroupCond::Const(true)
                 } else if exec == Bool::FALSE {
@@ -538,19 +651,15 @@ fn one_wave_exact(
                 }
                 let scc = last.read(Reg::Scc)?;
                 let support = st.bools.support(when);
-                if support.as_slice() == [Atom::Uniform(scc)] {
+                if !support.is_empty() && support.iter().all(|a| matches!(a, Atom::Uniform(_))) {
                     // Uniform scalar SCC: synchronize via lane 0 whenever the
                     // value depends on a memory/LDS load or atomic so the two
                     // host waves cannot observe concurrent writes differently.
-                    let unsafe_scc = if defs.contains_key(&scc) {
-                        per_lane_scalar.contains(&scc)
-                    } else {
-                        phi_unsafe.contains(&scc)
-                    };
-                    if unsafe_scc {
-                        return None;
-                    }
-                    if mem_scalar.contains(&scc) {
+                    if mem_scalar.contains(&scc)
+                        || support
+                            .iter()
+                            .any(|a| matches!(*a, Atom::Uniform(u) if mem_scalar.contains(&u)))
+                    {
                         GroupCond::LaneZero(when)
                     } else {
                         continue;
@@ -603,9 +712,9 @@ fn one_wave_exact(
     // Order intra-wave LDS across the two 32-lane host waves: placing a group
     // barrier before and after every LDS write/atomic orders every RAW, WAR
     // and WAW pair across all paths and loop iterations.
-    if cs.lds_bytes() > 0 {
+    if all_lds_in_lockstep {
         for (b, block) in p.blocks.iter().enumerate() {
-            if !reachable[b] {
+            if !in_lockstep[b] {
                 continue;
             }
             for (i, inst) in block.insts.iter().enumerate() {
@@ -639,6 +748,89 @@ fn one_wave_exact(
         res: &res,
     };
     emit_form_with(&form, strict, None, Some(&plan)).ok()
+}
+
+/// Reachable blocks that every thread of a one-wave group runs together once
+/// non-lockstep branches (`!lockstep_branches[d]`) diverge up to their
+/// immediate post-dominator (with a virtual exit after `Exit::End`).
+fn lockstep_blocks(p: &ir::Program, reachable: &[bool], lockstep_branches: &[bool]) -> Vec<bool> {
+    let n = p.blocks.len();
+    let succs: Vec<Vec<usize>> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(b, blk)| {
+            if reachable[b] {
+                blk.exit
+                    .successors()
+                    .into_iter()
+                    .filter(|&s| reachable[s])
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+
+    let words = n.div_ceil(64);
+    let full = vec![u64::MAX; words];
+    let mut pdom: Vec<Vec<u64>> = (0..n)
+        .map(|b| {
+            if !reachable[b] || succs[b].is_empty() {
+                let mut v = vec![0; words];
+                if reachable[b] {
+                    v[b / 64] |= 1 << (b % 64);
+                }
+                v
+            } else {
+                full.clone()
+            }
+        })
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..n).rev() {
+            if !reachable[b] || succs[b].is_empty() {
+                continue;
+            }
+            let mut v = full.clone();
+            for &t in &succs[b] {
+                for (w, pt) in v.iter_mut().zip(&pdom[t]) {
+                    *w &= pt;
+                }
+            }
+            v[b / 64] |= 1 << (b % 64);
+            if v != pdom[b] {
+                pdom[b] = v;
+                changed = true;
+            }
+        }
+    }
+
+    let mut in_ls = reachable.to_vec();
+    for (d, &reaches) in reachable.iter().enumerate() {
+        if !reaches || lockstep_branches[d] {
+            continue;
+        }
+        let Exit::Branch { taken, not_taken } = p.blocks[d].exit else {
+            continue;
+        };
+        if taken == not_taken {
+            continue;
+        }
+        let mut seen = vec![false; n];
+        let mut stack = succs[d].clone();
+        while let Some(x) = stack.pop() {
+            if seen[x] || (x != d && (pdom[d][x / 64] >> (x % 64) & 1) == 1) {
+                continue;
+            }
+            seen[x] = true;
+            in_ls[x] = false;
+            stack.extend(succs[x].iter().copied());
+        }
+    }
+    in_ls
 }
 
 /// Reverse-postorder index per block (`usize::MAX` if unreachable).
@@ -1169,5 +1361,173 @@ fn const_u32(op: Operand) -> Option<u32> {
         Operand::Const(c @ 128..=192) => Some(u32::from(c - 128)),
         Operand::Literal(k) => Some(k),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::{ComputeIo, ResourceType, RootParam, UsedResource};
+
+    /// One-wave64 compute shader with an early-out (`s_cbranch_execz -> end`),
+    /// a waterfall descriptor loop whose first-lane offset drives a local
+    /// `s_cbranch_scc1` diamond, and a 64-lane `v_readlane_b32(..., 40)` in a
+    /// loop after the diamond joins. Demoting only the waterfall-dependent
+    /// scalar diamond to a per-lane branch keeps the outer spine and loop in
+    /// exact 64-lane group lockstep without falling back to half-local reads.
+    #[test]
+    fn one_wave_exact_demotes_waterfall_scalar_diamonds_and_keeps_spine_exact() {
+        let words: Vec<u32> = vec![
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xBE86_0301, // s_mov_b32 s6, s1
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0xF408_0203,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[6:7], 0x0
+            0xF408_0A02,
+            0xFA00_0040, // s_load_dwordx4 s[40:43], s[4:5], 0x40
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x3420_0085, // v_lshlrev_b32 v16, 5, v0
+            // Early-out skip to s_endpgm so `once` is false on the body.
+            0x7DA2_009D, // v_cmpx_lt_u32 exec, 29, v0
+            0xBF88_001D, // s_cbranch_execz -> s_endpgm (+29 words)
+            0x7E04_0D00, // v_cvt_f32_u32 v2, v0
+            0x7E06_0302, // v_mov_b32 v3, v2
+            0x360E_0081, // v_and_b32 v7, 1, v0
+            0x340E_0E85, // v_lshlrev_b32 v7, 5, v7
+            // Waterfall descriptor loop reading `s20` per lane via `v_readfirstlane_b32`.
+            0xBE98_047E, // s_mov_b64 s[24:25], exec
+            0xBE96_047E, // s_mov_b64 s[22:23], exec
+            0x7E28_0507, // loop_wf: v_readfirstlane_b32 s20, v7
+            0x7DA4_0E14, // v_cmpx_eq_u32 exec, s20, v7
+            0xF40C_0302,
+            0x2800_0000, // s_load_dwordx8 s[12:19], s[4:5], s20
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF09C_0F08,
+            0x0043_0C02, // image_sample_lz v[12:15], v[2:3], s[12:19], s[8:11]
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xBE96_3A16, // s_andn2_wrexec_b64 s[22:23], s[22:23]
+            0xBF89_FFF6, // s_cbranch_execnz -> loop_wf (-10 words)
+            0xBEFE_0418, // s_mov_b64 exec, s[24:25]
+            // Per-lane `s_cbranch_scc1` diamond reading waterfall scalar `s20`.
+            0xBF06_8014, // s_cmp_eq_u32 s20, 0
+            0xBF85_0001, // s_cbranch_scc1 -> join_wf (+1 word)
+            0x4A18_1881, // v_add_nc_u32 v12, 1, v12
+            // join_wf:
+            // Spine loop reading lane 40 across the two 32-lane halves.
+            0xBE9E_0380, // s_mov_b32 s30, 0
+            // loop_post:
+            0xD760_001F,
+            0x0001_510C, // v_readlane_b32 s31, v12, 40
+            0x4A18_181F, // v_add_nc_u32 v12, s31, v12
+            0x801E_811E, // s_add_u32 s30, s30, 1
+            0xBF0A_821E, // s_cmp_lt_u32 s30, 2
+            0xBF85_FFFA, // s_cbranch_scc1 -> loop_post (-6 words)
+            0xE070_1000,
+            0x800A_0C10, // buffer_store_dword v12, v16, s[40:43], 0 offen
+            0xBF81_0000, // s_endpgm
+        ];
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 32,
+            layout: vec![
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 1,
+                    user_data: 1,
+                    slot: 1,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 0,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 16,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Sampler,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 1,
+                    slot: 1,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 2 << 1,
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let empty = crate::dxbc::build(&[]);
+        let c = Container::parse(&empty).unwrap();
+        let (p, st) = crate::range::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = st.unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        assert_eq!(res.waterfall.reads.len(), 1);
+
+        let base_opts = Options {
+            host_wave32: true,
+            narrow_waves: true,
+            halves_local: false,
+            halves_exchange: true,
+            halves_walk: true,
+            ..Options::default()
+        };
+        assert!(
+            emit_with(&c, &native, &p, &st, &io, &res, base_opts).is_err(),
+            "refused without whole-wave lockstep"
+        );
+
+        let exact_opts = Options {
+            halves_whole_wave: true,
+            ..base_opts
+        };
+        let exact = emit_with(&c, &native, &p, &st, &io, &res, exact_opts)
+            .expect("translates with exact spine lockstep");
+        let with_local = emit_with(
+            &c,
+            &native,
+            &p,
+            &st,
+            &io,
+            &res,
+            Options {
+                halves_local: true,
+                ..exact_opts
+            },
+        )
+        .expect("translates identically with halves_local on");
+        assert_eq!(exact.dxil, with_local.dxil);
     }
 }
