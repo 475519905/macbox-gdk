@@ -262,7 +262,7 @@ impl MouseFilter {
         *self = Self::default();
     }
 
-    fn step(&mut self, dx: i32, dy: i32, dt: f32, sens: f32, deadzone: f32) -> (f32, f32) {
+    fn step(&mut self, dx: i32, dy: i32, dt: f32, sens: f32, deadzone: f32, smooth_ms: f32) -> (f32, f32) {
         if !(dt > 0.0 && dt < 0.50) {
             self.reset();
             return (0.0, 0.0);
@@ -270,22 +270,24 @@ impl MouseFilter {
         let dt_eff = dt.clamp(0.004, 0.050);
         let sens = sens.clamp(0.1, 5.0);
         let deadzone = deadzone.clamp(0.0, 0.40);
+        let tau = (smooth_ms * 1e-3).clamp(0.0, 0.050);
         if dx != 0 || dy != 0 {
             let span = (dt + self.idle_secs.min(0.024)).clamp(0.004, 0.050);
             let gain = sens / (span * 520.0);
             let raw_x = (dx as f32 * gain).clamp(-1.5, 1.5);
             let raw_y = (dy as f32 * gain).clamp(-1.5, 1.5);
-            let mix = 1.0 - (-dt_eff / 0.006).exp();
+            let mix = if tau <= 1e-4 { 1.0 } else { 1.0 - (-dt_eff / tau).exp() };
             self.vel.0 += (raw_x - self.vel.0) * mix;
             self.vel.1 += (raw_y - self.vel.1) * mix;
             self.idle_secs = 0.0;
         } else {
             self.idle_secs += dt;
-            if self.idle_secs <= 0.014 {
+            let hold_limit = if tau <= 1e-4 { 0.010 } else { 0.014 };
+            if self.idle_secs <= hold_limit {
                 let decay = (-dt_eff / 0.018).exp();
                 self.vel.0 *= decay;
                 self.vel.1 *= decay;
-            } else if self.idle_secs < 0.022 {
+            } else if tau > 1e-4 && self.idle_secs < 0.022 {
                 let decay = (-dt_eff / 0.004).exp();
                 self.vel.0 *= decay;
                 self.vel.1 *= decay;
@@ -318,18 +320,27 @@ fn needs_recenter(pos: (i32, i32), mid: (i32, i32), client_size: (i32, i32)) -> 
 fn mouse_filter_clears_radial_deadzone_and_stops_cleanly() {
     let mut filter = MouseFilter::default();
     // Subtle 1 px movement at 125 Hz immediately clears the radial deadzone.
-    let (rx, ry) = filter.step(1, 0, 0.008, 1.0, 0.16);
+    let (rx, ry) = filter.step(1, 0, 0.008, 1.0, 0.16, 6.0);
     assert!(rx > 0.16 && ry.abs() < 1e-6, "got ({rx}, {ry})");
     // A single zero-delta 8 ms poll between 90 Hz packets keeps motion alive.
-    let (hold_x, _) = filter.step(0, 0, 0.008, 1.0, 0.16);
+    let (hold_x, _) = filter.step(0, 0, 0.008, 1.0, 0.16, 6.0);
     assert!(hold_x > 0.16, "dropped into deadzone on single beat gap: {hold_x}");
     // Genuine stop settles cleanly to exact zero within three 8 ms ticks.
-    let _ = filter.step(0, 0, 0.008, 1.0, 0.16);
-    assert_eq!(filter.step(0, 0, 0.008, 1.0, 0.16), (0.0, 0.0));
+    let _ = filter.step(0, 0, 0.008, 1.0, 0.16, 6.0);
+    assert_eq!(filter.step(0, 0, 0.008, 1.0, 0.16, 6.0), (0.0, 0.0));
     // A 250 ms frame hitch does not zero an active turn, while >500 ms resets.
-    let (hitch_x, _) = filter.step(8, 0, 0.25, 1.0, 0.16);
+    let (hitch_x, _) = filter.step(8, 0, 0.25, 1.0, 0.16, 6.0);
     assert!(hitch_x > 0.16, "250 ms hitch dropped turn: {hitch_x}");
-    assert_eq!(filter.step(8, 0, 0.60, 1.0, 0.16), (0.0, 0.0));
+    assert_eq!(filter.step(8, 0, 0.60, 1.0, 0.16, 6.0), (0.0, 0.0));
+
+    // Zero-smoothing direct mode reaches full target deflection on the first tick.
+    let mut direct = MouseFilter::default();
+    let mut smoothed = MouseFilter::default();
+    let (dx_direct, _) = direct.step(4, 0, 0.008, 1.0, 0.16, 0.0);
+    let (dx_smooth, _) = smoothed.step(4, 0, 0.008, 1.0, 0.16, 6.0);
+    assert!(dx_direct > dx_smooth, "direct={dx_direct} should exceed smoothed={dx_smooth}");
+    let _ = direct.step(0, 0, 0.008, 1.0, 0.16, 0.0);
+    assert_eq!(direct.step(0, 0, 0.008, 1.0, 0.16, 0.0), (0.0, 0.0));
 }
 
 #[test]
@@ -1806,6 +1817,13 @@ mod host {
                         .unwrap_or(0.16)
                         .clamp(0.0, 0.40)
                 });
+                static SMOOTH_MS: LazyLock<f32> = LazyLock::new(|| {
+                    std::env::var("MACBOX_MOUSE_SMOOTH_MS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<f32>().ok())
+                        .unwrap_or(6.0)
+                        .clamp(0.0, 50.0)
+                });
                 let mut mid = POINT { x: rect.right / 2, y: rect.bottom / 2 };
                 if ClientToScreen(hwnd, &mut mid) == 0 || GetForegroundWindow() != hwnd {
                     if *DESKTOP && self.captured { self.apply_cursor(false, thread); }
@@ -1847,7 +1865,7 @@ mod host {
                     self.anchor = Some((now, pos.x, pos.y, mid.x, mid.y));
                 }
                 let dt = now.duration_since(prev).as_secs_f32();
-                out.look = Some(self.filter.step(dx, dy, dt, *SENS, *DEADZONE));
+                out.look = Some(self.filter.step(dx, dy, dt, *SENS, *DEADZONE, *SMOOTH_MS));
                 out
             }
         }

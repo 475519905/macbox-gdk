@@ -886,6 +886,51 @@ static CAMetalLayer *layer;
 static void *metal_view;
 static int mfx_fg_enabled;
 
+static int metal_vsync_enabled(void)
+{
+    static int vsync = -1;
+    if (vsync < 0) {
+        const char *v = getenv("MACBOX_METAL_VSYNC");
+        vsync = !(v && (!strcmp(v, "0") || !strcasecmp(v, "false") || !strcasecmp(v, "off")));
+    }
+    return vsync;
+}
+
+static u64 max_frames_in_flight(void)
+{
+    static long cap = -1;
+    if (cap < 0) {
+        const char *v = getenv("MACBOX_MAX_FRAMES_IN_FLIGHT");
+        long n = (v && v[0]) ? strtol(v, NULL, 10) : 0;
+        if (n < 0) n = 0;
+        if (n > 3) n = 3;
+        cap = n;
+    }
+    return (u64)cap;
+}
+
+static double fg_pace_cap_sec(void)
+{
+    static double cap_s = -1.0;
+    if (cap_s < 0.0) {
+        const char *v = getenv("MACBOX_METALFX_FG_PACE_MS");
+        if (v && v[0]) {
+            double ms = strtod(v, NULL);
+            if (ms <= 0.0) cap_s = 0.0;
+            else if (ms > 25.0) cap_s = 0.025;
+            else cap_s = ms * 1e-3;
+        } else {
+            cap_s = 0.014;
+        }
+    }
+    return cap_s;
+}
+
+static pthread_mutex_t present_flight_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t present_flight_cv = PTHREAD_COND_INITIALIZER;
+static u64 present_submitted_seq;
+static u64 present_completed_seq;
+
 // The backing scale of the screen the layer's window is on (2 on Retina
 // displays). winemac leaves the Metal layer at its default scale of 1, so on
 // a 2x display the drawable had half the window's pixels in each direction
@@ -912,6 +957,9 @@ static CGSize fit_layer(void)
 {
     __block CGSize size;
     macdrv->on_main_thread(^{
+        BOOL vsync = metal_vsync_enabled() ? YES : NO;
+        if (layer.displaySyncEnabled != vsync)
+            layer.displaySyncEnabled = vsync;
         if (mfx_fg_enabled && layer.maximumDrawableCount < 3)
             layer.maximumDrawableCount = 3;
         CGSize points = layer.bounds.size;
@@ -956,6 +1004,7 @@ static NTSTATUS make_layer(void *p)
             }
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                layer.displaySyncEnabled = metal_vsync_enabled() ? YES : NO;
             });
             app_nap_suppress(0);
         }
@@ -1536,6 +1585,17 @@ static NTSTATUS present(void *p)
     @autoreleasepool {
         if (!layer) return 0;
         u64 start = now_ns();
+        u64 mfif = max_frames_in_flight();
+        if (mfif > 0) {
+            pthread_mutex_lock(&present_flight_lock);
+            while (present_submitted_seq > present_completed_seq
+                   && (present_submitted_seq - present_completed_seq) >= mfif) {
+                struct timespec ts = { .tv_sec = 0, .tv_nsec = 80000000 };
+                if (pthread_cond_timedwait_relative_np(&present_flight_cv, &present_flight_lock, &ts) == ETIMEDOUT)
+                    break;
+            }
+            pthread_mutex_unlock(&present_flight_lock);
+        }
         if (a->refit) fit_layer();
         u64 asked = now_ns();
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
@@ -1652,9 +1712,12 @@ static NTSTATUS present(void *p)
                                 float dt = (float)elapsed_s;
                                 if (dt < 0.008f) dt = 0.008f;
                                 if (dt > 0.125f) dt = 0.125f;
-                                double half_dt = fg_ema_dt * 0.35;
-                                if (half_dt < 0.004) half_dt = 0.004;
-                                if (half_dt > 0.014) half_dt = 0.014;
+                                double pace_cap = fg_pace_cap_sec();
+                                double half_dt = (pace_cap <= 0.0) ? 0.0 : (fg_ema_dt * (pace_cap < 0.010 ? 0.25 : 0.35));
+                                if (pace_cap > 0.0) {
+                                    if (half_dt < 0.003) half_dt = 0.003;
+                                    if (half_dt > pace_cap) half_dt = pace_cap;
+                                }
 
                                 // MTLFXFrameInterpolator expects motionVectorScale in inputWidth x inputHeight
                                 // pixel units and internally scales to outputWidth x outputHeight.
@@ -1864,9 +1927,21 @@ static NTSTATUS present(void *p)
         [encoder endEncoding];
         int st_on = stats_enabled();
         u64 shown = a->frame;
+        u64 pseq = 0;
+        if (mfif > 0) {
+            pthread_mutex_lock(&present_flight_lock);
+            pseq = ++present_submitted_seq;
+            pthread_mutex_unlock(&present_flight_lock);
+        }
         double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
         last_commit_at = committed;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (pseq > 0) {
+                pthread_mutex_lock(&present_flight_lock);
+                if (pseq > present_completed_seq) present_completed_seq = pseq;
+                pthread_cond_broadcast(&present_flight_cv);
+                pthread_mutex_unlock(&present_flight_lock);
+            }
             if (st_on && done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime)
                 note_gpu_gap(done, "the present of frame", shown, committed, prev_committed);
             if (done.status == MTLCommandBufferStatusError) {
@@ -1876,7 +1951,7 @@ static NTSTATUS present(void *p)
                             (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
             }
         }];
-        if (fg_paced_real) {
+        if (fg_paced_real && fg_pace_dt > 0.0) {
             [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
         } else {
             [commands presentDrawable:drawable];

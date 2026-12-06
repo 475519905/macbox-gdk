@@ -24,8 +24,11 @@ compiler_jobs=$(( cores / 4 ))
 d MACBOX_CONSOLE series-s
 d MACBOX_WINDOW_MAX 1600x900
 d MACBOX_METAL_RETINA 0
+d MACBOX_METAL_VSYNC 0
+d MACBOX_MAX_FRAMES_IN_FLIGHT 1
 d MACBOX_METAL_FPS_OVERLAY 1
 d MACBOX_METALFX_FG 1
+d MACBOX_METALFX_FG_PACE_MS 7
 
 # Shader, compute, and streaming throughput defaults
 d MACBOX_F16_HOST 1
@@ -38,6 +41,7 @@ d MACBOX_COMPUTE_BUDGET_MS 20
 
 # Desktop keyboard + mouse-look virtual controller preset
 d MACBOX_MOUSE_LOOK 1
+d MACBOX_MOUSE_SMOOTH_MS 0
 d MACBOX_DESKTOP_INPUT 1
 d MACBOX_ONE_PAD 1
 
