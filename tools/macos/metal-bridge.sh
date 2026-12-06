@@ -24,7 +24,7 @@ so_tmp="$so.tmp.$$"
 dll_tmp="$dll.tmp.$$"
 trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 
-/usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
+/usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O3 -march=x86-64-v2 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/macbox_metal.so -o "$so_tmp" \
     -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit <<'OBJC'
 // The unix side of MacBox's Metal backend. Wine calls these entries from
@@ -103,6 +103,40 @@ static NSString *ir_cache_dir;
 static NSString *archive_root;
 static NSMutableDictionary<NSString *, NSArray *> *ir_cache;
 static os_unfair_lock ir_cache_lock = OS_UNFAIR_LOCK_INIT;
+// Two 256-entry generations: keep a hot library across rotations rather
+// than releasing all 512 entries together. Caller holds ir_cache_lock.
+static NSMutableDictionary<NSString *, NSArray *> *ir_previous;
+static void ir_store_locked(NSString *key, NSArray *value,
+                            NSMutableDictionary *__strong *retired)
+{
+    if (ir_cache_dir && !ir_cache[key] && ir_cache.count >= 256) {
+        *retired = ir_previous;
+        ir_previous = ir_cache;
+        ir_cache = [NSMutableDictionary new];
+    }
+    [ir_previous removeObjectForKey:key];
+    ir_cache[key] = value;
+}
+
+static void ir_store(NSString *key, NSArray *value)
+{
+    // Destruction of old MTLLibraries must not block other lookup threads.
+    __attribute__((objc_precise_lifetime)) NSMutableDictionary *retired = nil;
+    os_unfair_lock_lock(&ir_cache_lock);
+    ir_store_locked(key, value, &retired);
+    os_unfair_lock_unlock(&ir_cache_lock);
+}
+
+static NSArray *ir_lookup(NSString *key)
+{
+    __attribute__((objc_precise_lifetime)) NSMutableDictionary *retired = nil;
+    os_unfair_lock_lock(&ir_cache_lock);
+    NSArray *value = ir_cache[key];
+    if (!value && (value = ir_previous[key])) ir_store_locked(key, value, &retired);
+    os_unfair_lock_unlock(&ir_cache_lock);
+    return value;
+}
+// End of IR cache operations.
 static NSArray<id<MTLBinaryArchive>> *read_archives;
 // Separate binary archive write streams for vertex render (0), compute (1),
 // mesh+fragment (2), and object+mesh+fragment geometry emulation (3) so Apple's
@@ -2216,9 +2250,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     NSString *entry = nil, *reflected = nil;
 
     // 1. In-memory IR cache lookup.
-    os_unfair_lock_lock(&ir_cache_lock);
-    NSArray *cached = ir_cache[key];
-    os_unfair_lock_unlock(&ir_cache_lock);
+    NSArray *cached = ir_lookup(key);
     if (cached) {
         library = cached[0];
         entry = cached[1];
@@ -2244,10 +2276,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
                     library = lib;
                     entry = e_str;
                     reflected = j_str;
-                    os_unfair_lock_lock(&ir_cache_lock);
-                    if (ir_cache_dir && ir_cache.count >= 512) [ir_cache removeAllObjects];
-                    ir_cache[key] = @[library, entry, reflected ?: @""];
-                    os_unfair_lock_unlock(&ir_cache_lock);
+                    ir_store(key, @[library, entry, reflected ?: @""]);
                 }
             }
         }
@@ -2329,10 +2358,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             snprintf(err, errlen, "newLibraryWithData: %s", lib_err.localizedDescription.UTF8String ?: "?");
             return nil;
         }
-        os_unfair_lock_lock(&ir_cache_lock);
-        if (ir_cache_dir && ir_cache.count >= 512) [ir_cache removeAllObjects];
-        ir_cache[key] = @[library, entry, reflected ?: @""];
-        os_unfair_lock_unlock(&ir_cache_lock);
+        ir_store(key, @[library, entry, reflected ?: @""]);
         if (file_path) {
             NSData *e_data = [entry dataUsingEncoding:NSUTF8StringEncoding];
             NSData *j_data = reflected ? [reflected dataUsingEncoding:NSUTF8StringEncoding] : [NSData data];

@@ -724,9 +724,9 @@ impl MetalHeap {
             return;
         }
         let timed = crate::metal::queue::stats_timing_on();
-        let (changed, scanned) = if slots_n >= 32_768 && ranges.len() >= 8 {
+        let (changed, scanned) = if slots_n >= 8_192 && ranges.len() >= 4 {
             use rayon::prelude::*;
-            let workers = rayon::current_num_threads().clamp(1, 6);
+            let workers = rayon::current_num_threads().clamp(1, 16);
             let chunk = ranges.len().div_ceil(workers);
             let parts: Vec<(Vec<(u32, u64)>, u64)> = ranges
                 .par_chunks(chunk)
@@ -750,9 +750,9 @@ impl MetalHeap {
             return;
         }
         let t0 = timed.then(std::time::Instant::now);
-        if changed.len() >= 256 {
+        if changed.len() >= 128 {
             use rayon::prelude::*;
-            let workers = rayon::current_num_threads().clamp(1, 6);
+            let workers = rayon::current_num_threads().clamp(1, 16);
             let target = changed.len().div_ceil(workers).max(64);
             let mut slices: Vec<&[(u32, u64)]> = Vec::with_capacity(workers);
             let mut pos = 0usize;

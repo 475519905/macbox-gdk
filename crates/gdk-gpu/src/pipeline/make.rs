@@ -469,7 +469,7 @@ fn queue(p: Arc<Pending>, now: bool) {
             );
             screen::WORKERS
         } else {
-            let max_workers = if crate::metal::on() { 12 } else { 8 };
+            let max_workers = if crate::metal::on() { 10 } else { 8 };
             std::thread::available_parallelism().map_or(2, |n| (n.get() * 2 / 3).clamp(2, max_workers))
         };
         let name = if p.screen { "gdk-pipelines-screen" } else { "gdk-pipelines" };

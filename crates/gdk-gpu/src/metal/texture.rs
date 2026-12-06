@@ -811,7 +811,7 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         return Vec::new();
     }
     if work.len() >= 2 {
-        let workers = work.len().min(rayon::current_num_threads().clamp(2, 8));
+        let workers = work.len().min(rayon::current_num_threads().clamp(2, 16));
         let mut buckets: Vec<Vec<&DirtyWork>> = (0..workers).map(|_| Vec::new()).collect();
         for (i, dw) in work.iter().enumerate() {
             buckets[i % workers].push(dw);
@@ -1022,7 +1022,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     let out = if work.is_empty() {
         Vec::new()
     } else if work.len() >= 2 {
-        let workers = work.len().min(rayon::current_num_threads().clamp(2, 8));
+        let workers = work.len().min(rayon::current_num_threads().clamp(2, 16));
         // LPT greedy bin-packing by estimated dirty bytes so large new streams
         // and multi-page updates balance evenly across workers (instead of
         // letting large false-dirty textures skew bucket loads).
